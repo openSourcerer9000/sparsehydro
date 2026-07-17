@@ -1,6 +1,6 @@
 """PyTorch-compatible model interface for gradient-based parameter estimation.
 
-:class:`ITorchModel` combines the sparsehydro :class:`~sparsehydro.interfaces.IModel`
+:class:`ITorchModel` combines the sparsehydro :class:`~sparsehydro.models.IModel`
 lifecycle with ``torch.nn.Module``, enabling automatic differentiation through the
 model computation so that parameters can be optimised with gradient-based methods
 (e.g. Adam, L-BFGS).
@@ -19,8 +19,8 @@ from __future__ import annotations
 from abc import abstractmethod
 from typing import Any
 
-from .enums import ModelState
-from .interfaces import IModel
+from ..enums import ModelState
+from .base import IModel
 
 
 try:
@@ -30,9 +30,9 @@ try:
     class ITorchModel(IModel, nn.Module):
         """Abstract interface for differentiable parsimonious models.
 
-        Inherits from both :class:`~sparsehydro.interfaces.IModel` and
+        Inherits from both :class:`~sparsehydro.models.IModel` and
         ``torch.nn.Module``.  Subclasses must implement all five
-        :class:`~sparsehydro.interfaces.IModel` lifecycle methods and
+        :class:`~sparsehydro.models.IModel` lifecycle methods and
         :meth:`forward` — the differentiable computation graph.
 
         The default :meth:`predict` implementation calls :meth:`forward` and
@@ -42,8 +42,8 @@ try:
         Gradient-tracked parameters should be declared as ``torch.nn.Parameter``
         attributes so that PyTorch optimisers can discover them via
         ``Module.parameters()``.  The sparsehydro
-        :meth:`~sparsehydro.interfaces.IModel.register_scalar_parameter` /
-        :meth:`~sparsehydro.interfaces.IModel.register_vector_parameter`
+        :meth:`~sparsehydro.models.IModel.register_scalar_parameter` /
+        :meth:`~sparsehydro.models.IModel.register_vector_parameter`
         registry holds *metadata* (bounds, units, description) for the same
         parameters to allow calibration algorithms to apply constraints.
 
@@ -52,7 +52,7 @@ try:
             import torch
             import torch.nn as nn
             from sparsehydro import ModelState, ScalarParameter
-            from sparsehydro.torch_model import ITorchModel
+            from sparsehydro.models import ITorchModel
 
             class LinearReservoir(ITorchModel):
                 def initialize(self) -> None:
@@ -86,23 +86,31 @@ try:
 
         @abstractmethod
         def forward(self, *args: Any, **kwargs: Any) -> "torch.Tensor":
-            """Differentiable forward pass.
+            """Differentiable forward pass producing the model output.
 
-            Implement the model computation using PyTorch operations so that
-            gradients propagate back through all ``nn.Parameter`` attributes.
-            Called by the default :meth:`predict` implementation.
+            Subclasses implement the model computation using torch operations
+            so that gradients flow back to the registered ``torch.nn.Parameter``
+            attributes.
 
-            :returns: Output tensor produced by the model.
+            :param args: Positional forcing inputs (e.g. a rainfall tensor).
+            :type args: Any
+            :param kwargs: Keyword forcing inputs.
+            :type kwargs: Any
+            :returns: The model output tensor with gradient tracking enabled.
             :rtype: torch.Tensor
             """
 
         def predict(self, *args: Any, **kwargs: Any) -> "torch.Tensor":
-            """Run the differentiable forward pass and return the output tensor.
+            """Run the differentiable forward pass and advance model state.
 
-            Delegates to :meth:`forward` and advances model state to
-            ``PREDICTED``.
+            Delegates to :meth:`forward` and sets the model state to
+            :attr:`~sparsehydro.enums.ModelState.PREDICTED`.
 
-            :returns: Output tensor from :meth:`forward`.
+            :param args: Positional forcing inputs forwarded to :meth:`forward`.
+            :type args: Any
+            :param kwargs: Keyword forcing inputs forwarded to :meth:`forward`.
+            :type kwargs: Any
+            :returns: The output tensor returned by :meth:`forward`.
             :rtype: torch.Tensor
             """
             result = self.forward(*args, **kwargs)

@@ -1,6 +1,6 @@
 """EnsembleModel — generic multi-model compositor.
 
-Combines any number of :class:`~sparsehydro.interfaces.IModel` instances via a
+Combines any number of :class:`~sparsehydro.models.IModel` instances via a
 **weighted sum** or **weighted product**.  All child model parameters are
 re-registered under prefixed names so a single
 :class:`~sparsehydro.calibration.CalibrationProblem` can calibrate the entire
@@ -10,11 +10,11 @@ natively.
 
 Usage::
 
-    from sparsehydro.ensemble import EnsembleModel
-    from sparsehydro.rdii import RDIIModel
+    from sparsehydro.models import EnsembleModel
+    from sparsehydro.models.rdii import RDIIModel
 
-    model_a = RDIIModel(n_triangles=3)
-    model_b = RDIIModel(n_triangles=2)
+    model_a = RDIIModel()
+    model_b = RDIIModel()
 
     ensemble = EnsembleModel(
         components=[
@@ -44,20 +44,20 @@ Weight bounds: ``[0.0, 2.0]``.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 import pandas as pd
 
-from .enums import ModelState
-from .interfaces import IModel
-from .parameters import ConstraintRecord, ScalarParameter
-from .registry import registry
+from ..enums import ModelState
+from .base import IModel
+from ..parameters import ConstraintRecord, FieldRecord, ScalarParameter, VectorParameter
+from ..registry import registry
 
 
 @registry.register
 class EnsembleModel(IModel):
-    """Combines N :class:`~sparsehydro.interfaces.IModel` instances via weighted sum or product.
+    """Combines N :class:`~sparsehydro.models.IModel` instances via weighted sum or product.
 
     Parameters are namespaced as ``{alias}_{original_name}`` to prevent collisions.
     Mixing weights ``w_1 … w_N`` are calibratable
@@ -68,32 +68,19 @@ class EnsembleModel(IModel):
     :param components: List of ``(model, extractor)`` pairs.  ``extractor`` is a
         callable ``(predict_df: pandas.DataFrame) → numpy.ndarray`` that selects
         the scalar output array from each child's ``predict()`` result.
+    :type components: list[tuple[IModel, Callable]]
     :param mode: Combination mode.  ``"sum"`` computes ``Σ w_i · y_i``; ``"product"``
         computes ``Π y_i^w_i``.  Defaults to ``"sum"``.
+    :type mode: str
     :param aliases: Optional label for each component used as a parameter prefix.
-        Defaults to ``"model_1"``, ``"model_2"``, …  Must be the same length as
-        *components* when provided.
+        Defaults to ``"model_1"``, ``"model_2"``, …
+    :type aliases: list[str] | None
     :param output_name: Column name for the combined output in ``predict()`` output.
         Defaults to ``"ensemble_output"``.
+    :type output_name: str
     :param normalize_weights: If ``True`` (default) and ``mode="sum"``, a
-        ``sum_w_leq_1`` constraint ``Σ w_i ≤ 1.0`` is registered and enforced
-        by the calibration framework.
-
-    Example::
-
-        ensemble = EnsembleModel(
-            components=[
-                (rdii_model,   lambda df: df["rdii_cfs"].to_numpy()),
-                (custom_model, lambda df: df["Q"].to_numpy()),
-            ],
-            mode="sum",
-            aliases=["rdii", "custom"],
-            output_name="Q_total",
-        )
-        ensemble.initialize()
-        ensemble.validate()
-        ensemble.prepare(forcing_df)
-        out = ensemble.predict()   # DataFrame: datetime, rdii_output, custom_output, Q_total
+        ``sum_w_leq_1`` constraint ``Σ w_i ≤ 1.0`` is registered.
+    :type normalize_weights: bool
     """
 
     model_name = "ensemble"
@@ -127,28 +114,24 @@ class EnsembleModel(IModel):
         self._mode: str = mode
         self._output_name: str = output_name
         self._normalize_weights: bool = normalize_weights and (mode == "sum")
-        self._param_maps: list[dict[str, str]] = []  # {orig_name: prefixed_name} per child
+        self._param_maps: list[dict[str, str]] = []
+        self._vector_param_maps: list[dict[str, str]] = []
+        self._param_owner: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # IModel lifecycle
     # ------------------------------------------------------------------
 
     def initialize(self) -> None:
-        """Register weight + child parameters, surface child constraints.
-
-        Any child still in CREATED or INITIALIZED state is automatically
-        initialized/validated before its parameters are flattened.
-        """
+        """Register weight + child parameters, surface child constraints."""
         n = len(self._children)
 
-        # Auto-initialize and validate children that haven't been already
         for child in self._children:
             if child.is_created():
                 child.initialize()
             if child.is_initialized():
                 child.validate()
 
-        # --- Weight parameters ---
         default_w = 1.0 / n if self._mode == "sum" else 1.0
         for i, alias in enumerate(self._aliases, start=1):
             self.register_scalar_parameter(ScalarParameter(
@@ -160,7 +143,6 @@ class EnsembleModel(IModel):
                 description=f"Mixing weight for component '{alias}'",
             ))
 
-        # --- Child parameter flattening with prefix ---
         self._param_maps = []
         for child, alias in zip(self._children, self._aliases):
             mapping: dict[str, str] = {}
@@ -179,7 +161,34 @@ class EnsembleModel(IModel):
                 mapping[orig_name] = prefixed
             self._param_maps.append(mapping)
 
-        # --- Child constraint metadata (prefixed) ---
+        self._vector_param_maps = []
+        for child, alias in zip(self._children, self._aliases):
+            vmapping: dict[str, str] = {}
+            for orig_name in child.vector_parameter_names:
+                prefixed = f"{alias}_{orig_name}"
+                vp = child.get_vector_parameter(orig_name)
+                self.register_vector_parameter(VectorParameter(
+                    name=prefixed,
+                    values=vp.values.copy(),
+                    lower_bounds=vp.lower_bounds.copy(),
+                    upper_bounds=vp.upper_bounds.copy(),
+                    units=vp.units,
+                    description=f"[{alias}] {vp.description}",
+                    calibrate=vp.calibrate,
+                ))
+                vmapping[orig_name] = prefixed
+            self._vector_param_maps.append(vmapping)
+
+        self._param_owner = {}
+        for i, alias in enumerate(self._aliases, 1):
+            self._param_owner[f"w_{i}"] = "weights"
+        for alias, mapping in zip(self._aliases, self._param_maps):
+            for prefixed_name in mapping.values():
+                self._param_owner[prefixed_name] = alias
+        for alias, vmapping in zip(self._aliases, self._vector_param_maps):
+            for prefixed_name in vmapping.values():
+                self._param_owner[prefixed_name] = alias
+
         for child, alias in zip(self._children, self._aliases):
             for cname, cdesc in zip(
                 child.inequality_constraint_names,
@@ -190,7 +199,32 @@ class EnsembleModel(IModel):
                     description=f"[{alias}] {cdesc}",
                 ))
 
-        # --- Ensemble-level weight constraint ---
+        self.register_output_field(FieldRecord(
+            name="datetime",
+            description="Simulation time step",
+        ))
+        for child, alias in zip(self._children, self._aliases):
+            child_calibratable = child.calibratable_output_names
+            self.register_output_field(FieldRecord(
+                name=f"{alias}_output",
+                units="",
+                description=(
+                    f"Raw signal from component '{alias}' "
+                    f"(calibratable outputs: {child_calibratable or 'n/a'})"
+                ),
+                calibratable=False,
+            ))
+        self.register_output_field(FieldRecord(
+            name=self._output_name,
+            units="",
+            description=(
+                f"Combined ensemble output ({self._mode} of "
+                f"{len(self._aliases)} components: "
+                f"{', '.join(self._aliases)})"
+            ),
+            calibratable=True,
+        ))
+
         if self._normalize_weights:
             w_labels = " + ".join(f"w_{i}" for i in range(1, n + 1))
             self.register_inequality_constraint(ConstraintRecord(
@@ -201,11 +235,7 @@ class EnsembleModel(IModel):
         self._state = ModelState.INITIALIZED
 
     def validate(self) -> bool:
-        """Check all parameter bounds and advance to VALIDATED.
-
-        :returns: ``True`` if all parameters are within bounds; ``False`` otherwise.
-        :rtype: bool
-        """
+        """Check all parameter bounds and advance to VALIDATED."""
         if not self.parameters_valid():
             return False
         self._state = ModelState.VALIDATED
@@ -214,7 +244,13 @@ class EnsembleModel(IModel):
     def prepare(self, data: Any, **kwargs: Any) -> None:
         """Sync ensemble parameters to children then call ``prepare(data)`` on each.
 
-        :param data: Input data forwarded unchanged to every child model's ``prepare``.
+        :param data: Forcing data forwarded unchanged to every child model.
+        :type data: Any
+        :param kwargs: Additional keyword arguments forwarded to each child's
+            ``prepare``.
+        :type kwargs: Any
+        :returns: Nothing.
+        :rtype: None
         """
         self._sync_to_children()
         for child in self._children:
@@ -224,12 +260,9 @@ class EnsembleModel(IModel):
     def predict(self) -> pd.DataFrame:
         """Sync parameters, run each child, and return the combined output.
 
-        :returns: DataFrame containing:
-
-            * ``datetime`` — copied from the first child's output (when present).
-            * ``{alias}_output`` — raw scalar output from each child (diagnostic).
-            * ``{output_name}`` — combined ensemble signal.
-
+        :returns: DataFrame with a ``datetime`` column (when available), one
+            ``{alias}_output`` column per component, and the combined
+            ``{output_name}`` column.
         :rtype: pandas.DataFrame
         """
         self._sync_to_children()
@@ -275,11 +308,8 @@ class EnsembleModel(IModel):
     def inequality_constraints(self) -> list[float]:
         """Concatenate child constraint residuals, then append ensemble-level constraints.
 
-        Child residuals are returned in alias order.  For sum mode with
-        ``normalize_weights=True``, ``Σ w_i − 1.0`` is appended last (feasible
-        when ≤ 0).
-
-        :returns: List of residuals ``g_j`` where ``g_j ≤ 0`` means feasible.
+        :returns: All child constraint residuals followed by the optional
+            ``Σ w_i - 1`` ensemble weight-normalisation residual.
         :rtype: list[float]
         """
         g: list[float] = []
@@ -294,6 +324,113 @@ class EnsembleModel(IModel):
         return g
 
     # ------------------------------------------------------------------
+    # Parameter inspection and configuration
+    # ------------------------------------------------------------------
+
+    def parameter_table(self) -> pd.DataFrame:
+        """Return a DataFrame summarising every registered scalar parameter.
+
+        :returns: One row per scalar parameter with ``parameter``, ``group``,
+            ``value``, ``lower_bound``, ``upper_bound``, ``units``,
+            ``calibrate`` and ``description`` columns.
+        :rtype: pandas.DataFrame
+        """
+        rows = []
+        for name in self.scalar_parameter_names:
+            p = self.get_scalar_parameter(name)
+            rows.append({
+                "parameter":   name,
+                "group":       self._param_owner.get(name, ""),
+                "value":       p.value,
+                "lower_bound": p.lower_bound,
+                "upper_bound": p.upper_bound,
+                "units":       p.units,
+                "calibrate":   p.calibrate,
+                "description": p.description,
+            })
+        return pd.DataFrame(rows)
+
+    def set_parameter(
+        self,
+        name: str,
+        *,
+        value: float | None = None,
+        lower_bound: float | None = None,
+        upper_bound: float | None = None,
+        calibrate: bool | None = None,
+    ) -> None:
+        """Update a parameter's value and/or bounds in-place.
+
+        :param name: Name of the registered scalar parameter to update.
+        :type name: str
+        :param value: New parameter value, or ``None`` to leave unchanged.
+        :type value: float | None
+        :param lower_bound: New lower bound, or ``None`` to leave unchanged.
+        :type lower_bound: float | None
+        :param upper_bound: New upper bound, or ``None`` to leave unchanged.
+        :type upper_bound: float | None
+        :param calibrate: New calibration flag, or ``None`` to leave unchanged.
+        :type calibrate: bool | None
+        :returns: Nothing.
+        :rtype: None
+        :raises KeyError: If no scalar parameter named *name* is registered.
+        """
+        self.get_scalar_parameter(name).update(
+            value=value,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+            calibrate=calibrate,
+        )
+
+    def collect_pareto_predictions(
+        self,
+        data: Any,
+        result: Any,
+        output_col: str | None = None,
+        **prepare_kwargs: Any,
+    ) -> np.ndarray:
+        """Apply every Pareto-front solution and return their combined outputs.
+
+        Iterates over each parameter vector on the Pareto front, runs the full
+        :meth:`prepare`/:meth:`predict` cycle, and stacks the resulting output
+        series.  The model's parameter values are restored afterwards.
+
+        :param data: Forcing data forwarded to :meth:`prepare`.
+        :type data: Any
+        :param result: Calibration result exposing ``param_names`` and
+            ``pareto_X`` (the Pareto-front parameter vectors).
+        :type result: Any
+        :param output_col: Output column to extract; defaults to the ensemble
+            ``output_name``.
+        :type output_col: str | None
+        :param prepare_kwargs: Extra keyword arguments forwarded to :meth:`prepare`.
+        :type prepare_kwargs: Any
+        :returns: Array of shape ``(n_pareto, n_timesteps)`` of combined outputs.
+        :rtype: numpy.ndarray
+        """
+        if output_col is None:
+            output_col = self._output_name
+
+        saved = {
+            name: self.read_flat_parameter(name)
+            for name in result.param_names
+        }
+
+        preds: list[np.ndarray] = []
+        try:
+            for x in result.pareto_X:
+                for name, value in zip(result.param_names, x):
+                    self.apply_flat_parameter(name, float(value))
+                self.prepare(data, **prepare_kwargs)
+                sim = self.predict()
+                preds.append(np.asarray(sim[output_col], dtype=float))
+        finally:
+            for name, value in saved.items():
+                self.apply_flat_parameter(name, value)
+
+        return np.array(preds)
+
+    # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
 
@@ -303,6 +440,11 @@ class EnsembleModel(IModel):
             for orig_name, prefixed_name in mapping.items():
                 child.get_scalar_parameter(orig_name).value = (
                     self.get_scalar_parameter(prefixed_name).value
+                )
+        for child, vmapping in zip(self._children, self._vector_param_maps):
+            for orig_name, prefixed_name in vmapping.items():
+                child.get_vector_parameter(orig_name).values[:] = (
+                    self.get_vector_parameter(prefixed_name).values
                 )
 
     # ------------------------------------------------------------------
@@ -328,3 +470,8 @@ class EnsembleModel(IModel):
     def n_components(self) -> int:
         """Number of child models."""
         return len(self._children)
+
+    @property
+    def param_owner(self) -> dict[str, str]:
+        """Mapping of prefixed parameter name → component alias."""
+        return dict(self._param_owner)
